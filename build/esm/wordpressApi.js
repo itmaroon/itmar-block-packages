@@ -5,6 +5,7 @@ import _ from 'lodash';
 import { ComboboxControl, ToggleControl, CheckboxControl } from '@wordpress/components';
 import apiFetch from '@wordpress/api-fetch';
 import { addQueryArgs } from '@wordpress/url';
+import { reconcileTaxonomySelection } from './taxonomySelection.js';
 
 //const _ = require("lodash");
 const restFetchData = async (path) => {
@@ -56,27 +57,68 @@ const SelectControl = (props) => {
 const ChoiceControl = (props) => {
     const { selectedSlug, choiceItems, dispTaxonomies, type, blockMap, fetchFunction, } = props;
     const [choices, setChoices] = useState([]);
+    const [resolvedTaxonomies, setResolvedTaxonomies] = useState(null);
     useEffect(() => {
         if (!selectedSlug)
             return; //ポストタイプのスラッグが選択されていないときは処理終了
+        let cancelled = false;
         const fetchData = async () => {
             try {
                 const fetchChoices = await fetchFunction(selectedSlug);
+                if (cancelled)
+                    return;
                 // ここでチェックを入れる
                 if (!fetchChoices) {
                     setChoices([]); // データがない場合は空配列にする
                     return;
                 }
                 setChoices(fetchChoices);
+                if (type === "taxonomy") {
+                    // The post type may have changed, or an old pattern may carry obsolete
+                    // taxonomy selections. Reconcile only after a successful response.
+                    if (reconcileTaxonomySelection(fetchChoices, [], [])) {
+                        setResolvedTaxonomies({ slug: selectedSlug, choices: fetchChoices });
+                    }
+                    return;
+                }
                 //指定の投稿タイプに含まれないフィールドを削除する
                 pruneChoiceItemsByObjectKeys(fetchChoices[0], choiceItems);
             }
             catch (error) {
-                console.error("Error fetching data:", error.message);
+                if (!cancelled)
+                    console.error("Error fetching data:", error.message);
             }
         };
         fetchData();
-    }, [selectedSlug, fetchFunction]);
+        return () => {
+            cancelled = true;
+        };
+    }, [selectedSlug, fetchFunction, type]);
+    useEffect(() => {
+        if (type !== "taxonomy" ||
+            !resolvedTaxonomies ||
+            resolvedTaxonomies.slug !== selectedSlug)
+            return;
+        const next = reconcileTaxonomySelection(resolvedTaxonomies.choices, choiceItems, dispTaxonomies);
+        if (!next)
+            return;
+        // Update attributes through callbacks, never mutate the parent's arrays.
+        // Equality guards also prevent a clean editor from being marked dirty.
+        if (!_.isEqual(next.choiceItems, choiceItems)) {
+            props.onChange(next.choiceItems);
+        }
+        if (!_.isEqual(next.dispTaxonomies, dispTaxonomies)) {
+            props.onSetDispTax(next.dispTaxonomies);
+        }
+    }, [
+        type,
+        selectedSlug,
+        resolvedTaxonomies,
+        choiceItems,
+        dispTaxonomies,
+        props.onChange,
+        props.onSetDispTax,
+    ]);
     //選択肢が変わったときに選択されている項目の配列内容を更新するハンドラ
     const handleChoiceChange = (checked, target, setItems) => {
         if (checked) {

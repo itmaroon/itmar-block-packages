@@ -8,6 +8,7 @@ import {
 } from "@wordpress/components";
 import apiFetch from "@wordpress/api-fetch";
 import { addQueryArgs } from "@wordpress/url";
+import { reconcileTaxonomySelection } from "./taxonomySelection";
 
 //const _ = require("lodash");
 
@@ -129,7 +130,7 @@ type ChoiceItem = string | ChoiceItemTerm;
 
 interface ChoiceControlProps {
   selectedSlug: string | undefined;
-  choiceItems: any[]; // 破壊的変更(splice)があるため any[] としていますが、本来は状態として管理すべきです
+  choiceItems: any[];
   dispTaxonomies: string[];
   type: "taxonomy" | "field" | "imgField";
   blockMap: Record<string, string>;
@@ -139,6 +140,28 @@ interface ChoiceControlProps {
   onBlockMapChange: (map: Record<string, string>) => void;
   onSetDispTax: (taxonomies: string[]) => void;
 }
+
+/** 値が URL になるフィールドのタイプ（SCF / ACF） */
+const URL_FIELD_TYPES = ["url", "page_link"];
+
+/** 画像の取り元にできるフィールドのタイプ（SCF / ACF） */
+const IMAGE_FIELD_TYPES = ["image", "gallery"];
+
+/**
+ * REST の acf（`フィールド名_source` に、ラベルとタイプが入っている）から、
+ * 「acf_フィールド名 → タイプ」の対応を作る。
+ */
+const acfFieldTypes = (acf: any): Record<string, string> => {
+  const types: Record<string, string> = {};
+  if (!acf || typeof acf !== "object") return types;
+  for (const [key, value] of Object.entries(acf)) {
+    const type = (value as any)?.type;
+    if (key.endsWith("_source") && typeof type === "string") {
+      types[`acf_${key.slice(0, -"_source".length)}`] = type;
+    }
+  }
+  return types;
+};
 
 //選択コントロールのレンダリング関数
 const ChoiceControl = (props: ChoiceControlProps) => {
@@ -152,11 +175,17 @@ const ChoiceControl = (props: ChoiceControlProps) => {
   } = props;
 
   const [choices, setChoices] = useState<any[]>([]);
+  const [resolvedTaxonomies, setResolvedTaxonomies] = useState<{
+    slug: string;
+    choices: any[];
+  } | null>(null);
   useEffect(() => {
     if (!selectedSlug) return; //ポストタイプのスラッグが選択されていないときは処理終了
+    let cancelled = false;
     const fetchData = async () => {
       try {
         const fetchChoices = await fetchFunction(selectedSlug);
+        if (cancelled) return;
         // ここでチェックを入れる
         if (!fetchChoices) {
           setChoices([]); // データがない場合は空配列にする
@@ -164,14 +193,56 @@ const ChoiceControl = (props: ChoiceControlProps) => {
         }
 
         setChoices(fetchChoices);
+        if (type === "taxonomy") {
+          // The post type may have changed, or an old pattern may carry obsolete
+          // taxonomy selections. Reconcile only after a successful response.
+          if (reconcileTaxonomySelection(fetchChoices, [], [])) {
+            setResolvedTaxonomies({ slug: selectedSlug, choices: fetchChoices });
+          }
+          return;
+        }
         //指定の投稿タイプに含まれないフィールドを削除する
         pruneChoiceItemsByObjectKeys(fetchChoices[0], choiceItems);
       } catch (error: any) {
-        console.error("Error fetching data:", error.message);
+        if (!cancelled) console.error("Error fetching data:", error.message);
       }
     };
     fetchData();
-  }, [selectedSlug, fetchFunction]);
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedSlug, fetchFunction, type]);
+
+  useEffect(() => {
+    if (
+      type !== "taxonomy" ||
+      !resolvedTaxonomies ||
+      resolvedTaxonomies.slug !== selectedSlug
+    ) return;
+
+    const next = reconcileTaxonomySelection(
+      resolvedTaxonomies.choices,
+      choiceItems,
+      dispTaxonomies,
+    );
+    if (!next) return;
+    // Update attributes through callbacks, never mutate the parent's arrays.
+    // Equality guards also prevent a clean editor from being marked dirty.
+    if (!_.isEqual(next.choiceItems, choiceItems)) {
+      props.onChange(next.choiceItems);
+    }
+    if (!_.isEqual(next.dispTaxonomies, dispTaxonomies)) {
+      props.onSetDispTax(next.dispTaxonomies);
+    }
+  }, [
+    type,
+    selectedSlug,
+    resolvedTaxonomies,
+    choiceItems,
+    dispTaxonomies,
+    props.onChange,
+    props.onSetDispTax,
+  ]);
 
   //選択肢が変わったときに選択されている項目の配列内容を更新するハンドラ
   const handleChoiceChange = (
@@ -266,7 +337,12 @@ const ChoiceControl = (props: ChoiceControlProps) => {
   }
 
   //階層化されたカスタムフィールドのフィールド名を表示する関数
-  const dispCustumFields = (obj: any, prefix = "", isImage = false) => {
+  const dispCustumFields = (
+    obj: any,
+    prefix = "",
+    isImage = false,
+    fieldTypes: Record<string, string> = {},
+  ) => {
     return Object.entries(obj).map(([key, value]) => {
       const fieldName = prefix ? `${prefix}.${key}` : key; //prefixはグループ名
 
@@ -281,13 +357,28 @@ const ChoiceControl = (props: ChoiceControlProps) => {
           <div className="group_area" key={fieldName}>
             <div className="group_label">{fieldLabel}</div>
             <div className="field_group">
-              {dispCustumFields(value, fieldName, isImage)}
+              {dispCustumFields(value, fieldName, isImage, fieldTypes)}
             </div>
           </div>
         );
       } else {
         if (key === "meta__acf_changed" || key === "meta_footnotes")
           return null; //_acf_changedは対象外
+
+        /*
+         * 画像の取り元（isImage）の一覧には、画像を持つフィールド（画像・ギャラリー）だけを出す。
+         * テキストや URL のフィールドを選ぶと、画像として読めず、表示が崩れる原因になる。
+         * グループの中のフィールドは、タイプが分からない（グループの情報に、中身のタイプが無い）ので、そのまま出す。
+         * すでに選ばれているものは、外せるように、タイプによらず出す。
+         */
+        if (
+          isImage &&
+          !prefix &&
+          !IMAGE_FIELD_TYPES.includes(fieldTypes[fieldName]) &&
+          !choiceItems.some((choiceField) => choiceField === fieldName)
+        ) {
+          return null;
+        }
 
         //フィールドを表示するブロックの選択肢
         const options = [
@@ -297,6 +388,13 @@ const ChoiceControl = (props: ChoiceControlProps) => {
           { value: "itmar/slide-mv", label: "itmar/slide-mv" },
           { value: "core/video", label: "core/video" },
         ];
+        //値が URL のフィールド（URL / ページリンク）は、ボタンの遷移先にもできる
+        if (URL_FIELD_TYPES.includes(fieldTypes[fieldName])) {
+          options.push({
+            value: "itmar/design-button",
+            label: "itmar/design-button",
+          });
+        }
 
         return (
           <div className="itmar_custom_field_set" key={fieldName}>
@@ -548,7 +646,7 @@ const ChoiceControl = (props: ChoiceControlProps) => {
                           }),
                           {},
                         ),
-                    })}
+                    }, "", false, acfFieldTypes(choice.acf))}
                   </div>
                 </>
               )}
@@ -635,6 +733,7 @@ const ChoiceControl = (props: ChoiceControlProps) => {
                       },
                       "",
                       true,
+                      acfFieldTypes(choice.acf),
                     )}
                   </div>
                 </>
@@ -964,11 +1063,13 @@ export const TermChoiceControl = (
  * カスタムフィールド（ACF/Meta）選択用
  */
 export const FieldChoiceControl = (
-  props: Omit<ChoiceControlProps, "fetchFunction" | "type">,
+  props: Omit<ChoiceControlProps, "fetchFunction" | "type"> & {
+    type?: "field" | "imgField";
+  },
 ) => (
   <ChoiceControl
+    type="field" // 既定はフィールド用。画像の取り元には、呼ぶ側が type="imgField" を渡す
     {...props}
-    type="field" // フィールド用であることを固定
     fetchFunction={restFieldes}
   />
 );
