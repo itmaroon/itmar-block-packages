@@ -91,7 +91,9 @@ export declare const TermChoiceControl: (props: Omit<ChoiceControlProps, "fetchF
 /**
  * カスタムフィールド（ACF/Meta）選択用
  */
-export declare const FieldChoiceControl: (props: Omit<ChoiceControlProps, "fetchFunction" | "type">) => import("react/jsx-runtime").JSX.Element;
+export declare const FieldChoiceControl: (props: Omit<ChoiceControlProps, "fetchFunction" | "type"> & {
+    type?: "field" | "imgField";
+}) => import("react/jsx-runtime").JSX.Element;
 /**
  * 画像系カスタムフィールド選択用
  */

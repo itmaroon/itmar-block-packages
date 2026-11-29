@@ -53,6 +53,26 @@ const SelectControl = (props) => {
             props.onChange(newInfo);
         } }));
 };
+/** 値が URL になるフィールドのタイプ（SCF / ACF） */
+const URL_FIELD_TYPES = ["url", "page_link"];
+/** 画像の取り元にできるフィールドのタイプ（SCF / ACF） */
+const IMAGE_FIELD_TYPES = ["image", "gallery"];
+/**
+ * REST の acf（`フィールド名_source` に、ラベルとタイプが入っている）から、
+ * 「acf_フィールド名 → タイプ」の対応を作る。
+ */
+const acfFieldTypes = (acf) => {
+    const types = {};
+    if (!acf || typeof acf !== "object")
+        return types;
+    for (const [key, value] of Object.entries(acf)) {
+        const type = value?.type;
+        if (key.endsWith("_source") && typeof type === "string") {
+            types[`acf_${key.slice(0, -"_source".length)}`] = type;
+        }
+    }
+    return types;
+};
 //選択コントロールのレンダリング関数
 const ChoiceControl = (props) => {
     const { selectedSlug, choiceItems, dispTaxonomies, type, blockMap, fetchFunction, } = props;
@@ -192,7 +212,7 @@ const ChoiceControl = (props) => {
         return items; // 必要なら返す
     }
     //階層化されたカスタムフィールドのフィールド名を表示する関数
-    const dispCustumFields = (obj, prefix = "", isImage = false) => {
+    const dispCustumFields = (obj, prefix = "", isImage = false, fieldTypes = {}) => {
         return Object.entries(obj).map(([key, value]) => {
             const fieldName = prefix ? `${prefix}.${key}` : key; //prefixはグループ名
             const fieldLabel = key.replace(/^(meta_|acf_)/, "");
@@ -200,11 +220,23 @@ const ChoiceControl = (props) => {
             if (typeof value === "object" &&
                 !Array.isArray(value) &&
                 value !== null) {
-                return (jsxs("div", { className: "group_area", children: [jsx("div", { className: "group_label", children: fieldLabel }), jsx("div", { className: "field_group", children: dispCustumFields(value, fieldName, isImage) })] }, fieldName));
+                return (jsxs("div", { className: "group_area", children: [jsx("div", { className: "group_label", children: fieldLabel }), jsx("div", { className: "field_group", children: dispCustumFields(value, fieldName, isImage, fieldTypes) })] }, fieldName));
             }
             else {
                 if (key === "meta__acf_changed" || key === "meta_footnotes")
                     return null; //_acf_changedは対象外
+                /*
+                 * 画像の取り元（isImage）の一覧には、画像を持つフィールド（画像・ギャラリー）だけを出す。
+                 * テキストや URL のフィールドを選ぶと、画像として読めず、表示が崩れる原因になる。
+                 * グループの中のフィールドは、タイプが分からない（グループの情報に、中身のタイプが無い）ので、そのまま出す。
+                 * すでに選ばれているものは、外せるように、タイプによらず出す。
+                 */
+                if (isImage &&
+                    !prefix &&
+                    !IMAGE_FIELD_TYPES.includes(fieldTypes[fieldName]) &&
+                    !choiceItems.some((choiceField) => choiceField === fieldName)) {
+                    return null;
+                }
                 //フィールドを表示するブロックの選択肢
                 const options = [
                     { value: "itmar/design-title", label: "itmar/design-title" },
@@ -213,6 +245,13 @@ const ChoiceControl = (props) => {
                     { value: "itmar/slide-mv", label: "itmar/slide-mv" },
                     { value: "core/video", label: "core/video" },
                 ];
+                //値が URL のフィールド（URL / ページリンク）は、ボタンの遷移先にもできる
+                if (URL_FIELD_TYPES.includes(fieldTypes[fieldName])) {
+                    options.push({
+                        value: "itmar/design-button",
+                        label: "itmar/design-button",
+                    });
+                }
                 return (jsxs("div", { className: "itmar_custom_field_set", children: [jsx(ToggleControl, { className: "field_choice", label: fieldLabel, checked: choiceItems.some((choiceField) => choiceField === fieldName), onChange: (checked) => {
                                 const newItems = handleChoiceChange(checked, fieldName, choiceItems);
                                 props.onChange(newItems);
@@ -290,7 +329,7 @@ const ChoiceControl = (props) => {
                                                 ...acc,
                                                 [`acf_${key}`]: value,
                                             }), {}),
-                                        }) })] }))] }, index));
+                                        }, "", false, acfFieldTypes(choice.acf)) })] }))] }, index));
                 }), type === "imgField" &&
                 choices.map((choice, index) => {
                     //metaの対象カスタムフィールドが含まれるかのフラグ
@@ -319,7 +358,7 @@ const ChoiceControl = (props) => {
                                                 ...acc,
                                                 [`acf_${key}`]: value,
                                             }), {}),
-                                        }, "", true) })] }))] }, index));
+                                        }, "", true, acfFieldTypes(choice.acf)) })] }))] }, index));
                 })] }));
 };
 const fetchPagesOptions = async (home_url) => {
@@ -525,8 +564,8 @@ const TermChoiceControl = (props) => jsx(ChoiceControl, { ...props, fetchFunctio
 /**
  * カスタムフィールド（ACF/Meta）選択用
  */
-const FieldChoiceControl = (props) => (jsx(ChoiceControl, { ...props, type: "field" // フィールド用であることを固定
-    , fetchFunction: restFieldes }));
+const FieldChoiceControl = (props) => (jsx(ChoiceControl, { type: "field" // 既定はフィールド用。画像の取り元には、呼ぶ側が type="imgField" を渡す
+    , ...props, fetchFunction: restFieldes }));
 
 export { ArchiveSelectControl, FieldChoiceControl, PageSelectControl, PostSelectControl, TermChoiceControl, fetchArchiveOptions, fetchPagesOptions, fetchPostOptions, restFetchData, restFieldes, restTaxonomies, termToDispObj };
 //# sourceMappingURL=wordpressApi.js.map
